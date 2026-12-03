@@ -20,40 +20,57 @@ const SIGNALS = {
     label: 'Coolant Temp',
     aliases: ['t-coolant', 'coolant temp', 'coolant temperature', 'coolant temperature at engine output', 'engine coolant temperature physical'],
     preferred: ['coolant temperature at engine output', 'engine coolant temperature physical', 't-coolant'],
+    // "...(Low Temperature)" is a second coolant sensor that reads a fixed 150 when not fitted.
+    exclude: ['raw', 'voltage', 'low temperature'],
     unit: 'deg',
     min: -40,
     max: 260,
   },
   oilPressure: {
     label: 'Oil Pressure',
-    aliases: ['p-oil', 'oil pressure value filtered', 'engine oil pressure after oil filter', 'oil pressure'],
-    preferred: ['p-oil', 'oil pressure value filtered', 'engine oil pressure after oil filter'],
-    exclude: ['raw', 'voltage', 'adc', 'physical value'],
+    // "engine oil pressure after oil filter" and "redundant oil pressure" are unfitted sensors that
+    // report a constant substitute value (60) in every DiagSmart log, so they must never be chosen.
+    aliases: ['p-oil', 'oil pressure value filtered', 'oil pressure'],
+    preferred: ['p-oil', 'oil pressure value filtered'],
+    // WISE10 G171 exports name the main (CAN) oil pressure channel exactly "Oil pressure".
+    exact: ['oil pressure'],
+    exclude: ['raw', 'voltage', 'adc', 'physical value', 'after oil filter', 'redundant', 'indicator', 'lamp'],
     unit: 'PSI',
     min: -50,
     max: 15000,
   },
   oilTemp: {
     label: 'Oil Temp',
-    aliases: ['t-oil', 'sensed value of oil temperature', 'oil temperature in oil sump', 'oil temp', 'oil temperature'],
-    preferred: ['t-oil', 'sensed value of oil temperature', 'oil temperature in oil sump'],
-    exclude: ['raw voltage'],
+    aliases: ['t-oil', 'sensed value of oil temperature', 'oil temperature in oil sump', 'engine oil temperature physical value', 'oil temp', 'oil temperature'],
+    preferred: ['t-oil', 'sensed value of oil temperature', 'oil temperature in oil sump', 'engine oil temperature physical value'],
+    // G171 exports include "Engine oil temperature original voltage" (sensor mV), which must be skipped.
+    exclude: ['raw', 'voltage'],
     unit: 'deg',
     min: -40,
     max: 300,
   },
   engineState: { label: 'Engine State', aliases: ['engine state'], unit: '', min: -100, max: 1000 },
-  engineOperation: { label: 'Engine Operation', aliases: ['engine operation status'], unit: '', min: null, max: null, type: 'text' },
+  engineOperation: { label: 'Engine Operation', aliases: ['engine operation status', 'engine status'], unit: '', min: null, max: null, type: 'text' },
   breakerState: { label: 'Breaker State', aliases: ['breaker state'], unit: '', min: -100, max: 1000 },
   starter1: { label: 'Starter 1', aliases: ['starter 1', 'starter'], unit: '', min: 0, max: 1 },
-  speedRequest: { label: 'Speed Request', aliases: ['speed request'], exclude: ['fan external'], unit: '%', min: 0, max: 120 },
+  speedRequest: { label: 'Speed Request', aliases: ['speed request'], exclude: ['fan external', 'switch'], unit: '%', min: 0, max: 120 },
   voltageRequest: { label: 'Voltage Request', aliases: ['voltage request'], unit: '%', min: 0, max: 120 },
-  intakeTemp: { label: 'Intake Manifold Temp', aliases: ['t-intmanifold', 'int manifold', 'intake manifold'], unit: 'deg', min: -40, max: 260 },
+  intakeTemp: {
+    label: 'Intake Manifold Temp',
+    aliases: ['t-intmanifold', 'int manifold', 'intake manifold', 'post-intercooler intake air temperature physical value', 'intake temperature after intercooled'],
+    preferred: ['t-intmanifold', 'post-intercooler intake air temperature physical value', 'intake temperature after intercooled'],
+    // "Intake manifold pressure ..." columns also contain "intake manifold".
+    exclude: ['pressure', 'raw', 'voltage'],
+    unit: 'deg',
+    min: -40,
+    max: 260,
+  },
   preLubePump: { label: 'Pre-Lube Pump', aliases: ['pre-lube pump', 'pre lube pump'], unit: '', min: 0, max: 1 },
   batteryVoltage: {
     label: 'Battery Voltage',
     aliases: ['sensed battery voltage', 'battery voltage before defect', 'battery voltage'],
     preferred: ['sensed battery voltage', 'battery voltage before defect', 'battery voltage'],
+    exclude: ['raw'],
     unit: 'V',
     min: 0,
     max: 60,
@@ -96,6 +113,13 @@ const DATE_PATTERNS = [
   /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?/,
   /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})\s+(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?/,
 ]
+
+// The analysis is posted from a Web Worker, so it must be structured-cloneable: copy only the display
+// fields of a signal's config, never the whole config (it can hold functions such as `scale`).
+function signalMeta(key) {
+  const { label, unit, type } = SIGNALS[key]
+  return { label, unit, type }
+}
 
 export function parseLogFile({ buffer, text, fileName }) {
   const extension = (fileName.split('.').pop() || '').toLowerCase()
@@ -163,7 +187,7 @@ function buildSheetProfile(name, rows) {
 }
 
 function buildAnalysis(fileName, sheets, selectedSheet) {
-  const channelMap = mapChannels(selectedSheet.headers)
+  const channelMap = mapChannels(selectedSheet.headers, selectedSheet.dataRows)
   const parsed = normalizeRows(selectedSheet, channelMap)
   const series = parsed.series.sort((a, b) => a.timestamp - b.timestamp)
   convertOilPressureToPsi(series)
@@ -174,7 +198,7 @@ function buildAnalysis(fileName, sheets, selectedSheet) {
   const parameterStats = computeParameterStats(selectedSheet, channelMap)
   const availableSignals = Object.entries(channelMap)
     .filter(([, index]) => index >= 0)
-    .map(([key, index]) => ({ key, index, ...SIGNALS[key], source: selectedSheet.headers[index] }))
+    .map(([key, index]) => ({ key, index, ...signalMeta(key), source: selectedSheet.headers[index] }))
 
   return {
     fileName,
@@ -359,7 +383,7 @@ function computeStats(series, invalidCounts) {
     const values = series.map((point) => point[signal]).filter(isFiniteNumber)
     if (!values.length) return
     statsBySignal[signal] = {
-      ...SIGNALS[signal],
+      ...signalMeta(signal),
       min: Math.min(...values),
       max: Math.max(...values),
       avg: average(values),
@@ -514,17 +538,25 @@ function collapseRepeatedEvents(events) {
   return collapsed.map(({ baseDetail, ...event }) => event)
 }
 
-function mapChannels(headers) {
+function mapChannels(headers, dataRows = null) {
   const lowerHeaders = headers.map((header) => String(header || '').toLowerCase())
   const map = {}
   Object.entries(SIGNALS).forEach(([key, config]) => {
-    map[key] = bestHeaderIndex(lowerHeaders, config)
+    const candidates = rankHeaderCandidates(lowerHeaders, config)
+    let index = candidates[0]?.index ?? -1
+    // A header can match while its data is unusable (e.g. a raw sensor voltage column). If the best
+    // match has no in-range values, fall back to the next-best match that does.
+    if (dataRows && config.type !== 'text' && candidates.length > 1 && !columnHasValidValues(dataRows, index, key)) {
+      const usable = candidates.find((candidate) => columnHasValidValues(dataRows, candidate.index, key))
+      if (usable) index = usable.index
+    }
+    map[key] = index
   })
   return map
 }
 
-function bestHeaderIndex(lowerHeaders, config) {
-  let best = { index: -1, score: 0 }
+function rankHeaderCandidates(lowerHeaders, config) {
+  const candidates = []
   lowerHeaders.forEach((header, index) => {
     let score = 0
     for (const alias of config.aliases || []) {
@@ -533,12 +565,23 @@ function bestHeaderIndex(lowerHeaders, config) {
     for (const alias of config.preferred || []) {
       if (header.includes(alias)) score += 40 - config.preferred.indexOf(alias) * 5 + alias.length / 10
     }
+    for (const alias of config.exact || []) {
+      if (header.trim() === alias) score += 30
+    }
     for (const rejected of config.exclude || []) {
       if (header.includes(rejected)) score -= 25
     }
-    if (score > best.score) best = { index, score }
+    if (score > 0) candidates.push({ index, score })
   })
-  return best.score > 0 ? best.index : -1
+  // Stable sort keeps the earlier column first when scores tie.
+  return candidates.sort((a, b) => b.score - a.score)
+}
+
+function columnHasValidValues(dataRows, columnIndex, signal) {
+  for (const row of dataRows) {
+    if (cleanNumeric(signal, applyScale(signal, parseNumeric(row[columnIndex]))) !== null) return true
+  }
+  return false
 }
 
 function scoreSheet(sheet) {
